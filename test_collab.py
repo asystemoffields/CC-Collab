@@ -26,6 +26,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import collab
+import launcher
 
 
 # ── Fixtures ─────────────────────────────────────────────────────
@@ -36,6 +37,13 @@ def state_dir(tmp_path):
     d = tmp_path / "state"
     d.mkdir()
     return d
+
+
+@pytest.fixture
+def launcher_state(state_dir, monkeypatch):
+    """No session test should ever inspect or change a developer's own state."""
+    monkeypatch.setattr(launcher, "STATE_DIR", state_dir)
+    return state_dir
 
 
 @pytest.fixture
@@ -1183,6 +1191,18 @@ class TestIntegration:
 class TestWindowControl:
     """Window control tests — mock the new inject.py-based API."""
 
+    @pytest.fixture(autouse=True)
+    def terminal_backend(self, monkeypatch):
+        backend = mock.Mock()
+        backend.name = "test"
+        backend.find_target.return_value = ""
+        monkeypatch.setattr(collab, "_injection_backend", backend)
+
+    def test_missing_backend(self, state, monkeypatch):
+        monkeypatch.setattr(collab, "_injection_backend", None)
+        with pytest.raises(SystemExit):
+            collab.cmd_inject(state, "dev1", "hello")
+
     def test_cmd_windows_no_consoles(self, state, capture_stdout):
         with mock.patch("collab.list_all_sessions", return_value={}):
             collab.cmd_join(state, "alice", "test")
@@ -1777,6 +1797,7 @@ class TestAutoHeartbeat:
 # ══════════════════════════════════════════════════════════════
 
 
+@pytest.mark.usefixtures("launcher_state")
 class TestClaudeMdSetup:
     """Tests for setup_claude_md in launcher.py — injection of collab instructions."""
 
@@ -1855,6 +1876,7 @@ class TestClaudeMdSetup:
         assert "After content." in content
 
 
+@pytest.mark.usefixtures("launcher_state")
 class TestClaudeMdCleanup:
     """Tests for cmd_cleanup in collab.py — removal of collab instructions."""
 
@@ -1950,3 +1972,93 @@ class TestClaudeMdCleanup:
         restored = claude_md.read_text(encoding="utf-8")
         assert "# Original" in restored
         assert launcher.COLLAB_MARKER not in restored
+
+
+@pytest.mark.usefixtures("launcher_state")
+class TestSessionOwnership:
+    def test_stop_in_another_directory_refuses_cleanup_and_reset(self, tmp_path, monkeypatch):
+        a, b = tmp_path / "a", tmp_path / "b"
+        a.mkdir()
+        b.mkdir()
+        (a / "CLAUDE.md").write_bytes(b"From A")
+        (b / "CLAUDE.md").write_bytes(b"From B")
+        launcher.setup_claude_md(a)
+        monkeypatch.chdir(b)
+        monkeypatch.setattr(sys, "argv", ["ccollab", "--stop"])
+        with mock.patch.object(launcher, "reset_state") as reset:
+            assert launcher.main() == 1
+            reset.assert_not_called()
+        assert (b / "CLAUDE.md").read_bytes() == b"From B"
+        assert launcher.cleanup_claude_md(a)
+        assert (a / "CLAUDE.md").read_bytes() == b"From A"
+
+    def test_launch_cannot_erase_another_session(self, tmp_path):
+        other = tmp_path / "other"
+        other.mkdir()
+        launcher.setup_claude_md(tmp_path)
+        with mock.patch.object(launcher, "reset_state") as reset:
+            with pytest.raises(SystemExit, match="belongs"):
+                launcher.setup_claude_md(other, reset=True)
+            reset.assert_not_called()
+        assert not (other / "CLAUDE.md").exists()
+
+    def test_generated_file_with_user_edits_survives_stop(self, tmp_path, monkeypatch):
+        launcher.setup_claude_md(tmp_path)
+        note = tmp_path / "CLAUDE.md"
+        with note.open("ab") as stream:
+            stream.write(b"\nKeep this text.\n")
+        monkeypatch.setattr(sys, "argv", ["ccollab", str(tmp_path), "--stop"])
+        with mock.patch.object(launcher, "reset_state") as reset:
+            assert launcher.main() == 0
+            reset.assert_called_once()
+        assert note.read_bytes() == b"\nKeep this text.\n"
+
+    @pytest.mark.parametrize("original", [b"", b"Two spaces  \r\n\r\n", b"No newline"])
+    def test_original_bytes_and_empty_files_survive(self, tmp_path, original):
+        note = tmp_path / "CLAUDE.md"
+        note.write_bytes(original)
+        launcher.setup_claude_md(tmp_path)
+        launcher.setup_claude_md(tmp_path, num_nodes=5)
+        assert launcher.cleanup_claude_md(tmp_path)
+        assert note.read_bytes() == original
+
+    def test_keep_edits_above_and_below_the_generated_section(self, tmp_path, state):
+        note = tmp_path / "CLAUDE.md"
+        note.write_bytes(b"Original")
+        launcher.setup_claude_md(tmp_path)
+        note.write_bytes(note.read_bytes().replace(b"Original", b"Revision") + b"\nFooter")
+        collab.cmd_cleanup(state, str(tmp_path))
+        assert note.read_bytes() == b"Revision\n\n\nFooter"
+
+    def test_managed_edits_are_left_for_review(self, tmp_path):
+        launcher.setup_claude_md(tmp_path)
+        note = tmp_path / "CLAUDE.md"
+        changed = note.read_bytes().replace(b"## Multi-Instance", b"## My Multi-Instance")
+        note.write_bytes(changed)
+        with mock.patch.object(launcher, "reset_state") as reset:
+            assert not launcher.cleanup_claude_md(tmp_path, stop=True)
+            reset.assert_not_called()
+        assert note.read_bytes() == changed
+
+    def test_legacy_backup_without_owner_is_never_applied(self, tmp_path, launcher_state):
+        backup = launcher_state / "_claude_md_backup"
+        backup.write_bytes(b"Unknown project")
+        note = tmp_path / "CLAUDE.md"
+        note.write_bytes(b"Current project")
+        with mock.patch.object(launcher, "reset_state") as reset:
+            assert not launcher.cleanup_claude_md(tmp_path, stop=True)
+            reset.assert_not_called()
+        assert note.read_bytes() == b"Current project"
+        assert backup.read_bytes() == b"Unknown project"
+
+    def test_reset_keeps_session_ownership_and_unrelated_files(self, tmp_path, state):
+        launcher.setup_claude_md(tmp_path)
+        other = state.dir / "user-notes.txt"
+        other.write_bytes(b"Keep me")
+        collab.cmd_reset(state, confirm=True)
+        assert other.read_bytes() == b"Keep me"
+        assert (state.dir / launcher._SESSION_NAME).exists()
+        assert launcher.cleanup_claude_md(tmp_path, stop=True)
+        assert not (tmp_path / "CLAUDE.md").exists()
+        assert not (state.dir / launcher._SESSION_NAME).exists()
+        assert other.read_bytes() == b"Keep me"

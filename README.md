@@ -8,7 +8,11 @@ The launcher opens terminal windows, each running Claude Code with a designated 
 
 The **lead** instance acts as an autonomous manager: it breaks down the user's request into tasks, assigns them to dev instances, and can directly control their terminals (inject prompts, interrupt generation, nudge for attention) via platform-native APIs.
 
-The launcher auto-injects collaboration instructions into the target project's `CLAUDE.md`, so each instance knows how to participate without manual setup.
+The launcher adds a marked collaboration section to the target project's `CLAUDE.md`.
+
+Run `ccollab --stop` from that project or pass its path explicitly. Each state directory tracks one project. Starting or stopping from a different directory leaves both projects and the active state alone. Use a separate, absolute `COLLAB_STATE_DIR` for an independent session.
+
+Cleanup keeps edits outside the marked section, including text added to a file the launcher created. If the section itself changed, review it before retrying. For older sessions without a recorded owner, review the file and use `collab cleanup` in the original project to remove the marked section. Legacy backups are never restored automatically.
 
 ## Requirements
 
