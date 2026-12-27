@@ -20,7 +20,6 @@ Usage:
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -1758,42 +1757,12 @@ def cmd_validate(state: State, repair: bool = False):
         print(f"\n  Run with --repair to auto-fix {len(issues)} issue(s)")
 
 
-_COLLAB_MARKER = "<!-- COLLAB:AUTO -->"
-
 def cmd_cleanup(state: State, project_dir: str = ""):
-    """Remove collaboration instructions from CLAUDE.md, restoring it to pre-session state."""
-    import re as _re
-    # Determine project directory
-    if project_dir:
-        pdir = Path(project_dir).resolve()
-    else:
-        pdir = Path.cwd()
-
-    claude_md = pdir / "CLAUDE.md"
-    if not claude_md.exists():
-        print("[OK] No CLAUDE.md found — nothing to clean up")
-        return
-
-    content = claude_md.read_text(encoding="utf-8")
-    if _COLLAB_MARKER not in content:
-        print("[OK] CLAUDE.md has no collaboration section — nothing to clean up")
-        return
-
-    # Remove the auto-generated section (between markers)
-    pattern = _re.compile(
-        rf"\n*{_re.escape(_COLLAB_MARKER)}.*?{_re.escape(_COLLAB_MARKER)}\n*",
-        _re.DOTALL,
-    )
-    cleaned = pattern.sub("\n", content).strip()
-
-    if cleaned:
-        claude_md.write_text(cleaned + "\n", encoding="utf-8")
-        print(f"[OK] Removed collaboration section from {claude_md}")
-        print("     Your original CLAUDE.md content is preserved")
-    else:
-        # If CLAUDE.md was entirely the collab section, remove the file
-        claude_md.unlink()
-        print(f"[OK] Removed {claude_md} (it only contained collaboration instructions)")
+    """Apply the same ownership and marker checks as the session launcher."""
+    from launcher import cleanup_claude_md
+    project = Path(project_dir) if project_dir else Path.cwd()
+    if not cleanup_claude_md(project, state_dir=state.dir):
+        sys.exit(1)
 
 
 def cmd_reset(state: State, confirm: bool = False):
@@ -1801,8 +1770,15 @@ def cmd_reset(state: State, confirm: bool = False):
         print("[ERROR] This will delete ALL collaboration state.")
         print("        Use --confirm to proceed.")
         sys.exit(1)
-    shutil.rmtree(state.dir, ignore_errors=True)
-    state.__init__(state.dir)
+    # The session record must survive a reset so a subsequent stop still
+    # knows the owner. A custom state directory may also contain user files.
+    for name, default in _DEFAULTS.items():
+        with FileLock(state._path(name)):
+            state.write(name, default)
+    for pattern in ("_signal_*", "_run_*.bat", "_run_*.sh"):
+        for path in state.dir.glob(pattern):
+            if path.is_file():
+                path.unlink(missing_ok=True)
     print("[OK] All collaboration state has been cleared")
 
 

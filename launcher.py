@@ -9,18 +9,19 @@ Usage:
     python launcher.py /path/to/project --nodes 5
 """
 
+import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import sysconfig
 import time
+import tempfile
 from pathlib import Path
 
 COLLAB_DIR = Path(__file__).parent.resolve()
 COLLAB_PY  = COLLAB_DIR / "collab.py"
-STATE_DIR  = COLLAB_DIR / "state"
+STATE_DIR  = Path(os.environ.get("COLLAB_STATE_DIR", COLLAB_DIR / "state")).resolve()
 
 # Bash-friendly path (forward slashes work in Git Bash on Windows)
 COLLAB_PY_BASH = str(COLLAB_PY).replace("\\", "/")
@@ -269,7 +270,7 @@ Ref: {PROTOCOL_FILE.as_posix()}
 {COLLAB_MARKER}"""
 
 
-_BACKUP_NAME = "_claude_md_backup"
+_SESSION_NAME = "_claude_md_session.json"
 
 
 def pre_trust_directory(project_dir: Path):
@@ -301,89 +302,124 @@ def pre_trust_directory(project_dir: Path):
         print(f"  You may need to accept the trust dialog manually in each window.")
 
 
+def _session_lock(state_dir: Path):
+    from collab import FileLock
+    state_dir.mkdir(parents=True, exist_ok=True)
+    return FileLock(state_dir / _SESSION_NAME)
+
+
+def _session(state_dir: Path, project_dir: Path):
+    path = state_dir / _SESSION_NAME
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if Path(data["project"]) != project_dir:
+        raise ValueError(f"Session belongs to {data['project']}. Stop it from that project first.")
+    return data
+
+
+def _replace_text(path: Path, text: str):
+    """Stage beside the target so a failed write cannot truncate it."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_bytes(text.encode("utf-8"))
+        if path.exists():
+            shutil.copymode(path, staged)
+        staged.replace(path)
+
+
+def _split_section(text: str, session):
+    if text.count(COLLAB_MARKER) != 2:
+        raise ValueError("Ambiguous collaboration markers. Left CLAUDE.md intact.")
+    start = text.index(COLLAB_MARKER)
+    end = text.rindex(COLLAB_MARKER) + len(COLLAB_MARKER)
+    if session and text[start:end].replace("\r\n", "\n") != session["section"]:
+        raise ValueError("The managed section was edited. Review CLAUDE.md before cleanup.")
+    return text[:start], text[end:]
+
+
 def setup_claude_md(project_dir: Path, num_nodes: int = 3, tier: str = "full",
-                    lead_model: str | None = None):
-    """Create or update CLAUDE.md with collaboration instructions.
-    Saves a backup of the original content so cleanup can restore it.
-
-    `lead_model` is used only when `tier == "lite"` — if the lead is a full-tier
-    model in an otherwise lite session, the rich lead playbook is appended so the
-    lead has the management instructions Haiku/Sonnet devs don't need.
-    """
+                    lead_model: str | None = None, *, reset: bool = False):
+    """Refresh the managed block while preserving text outside its markers."""
+    project_dir = project_dir.resolve()
     claude_md = project_dir / "CLAUDE.md"
-    backup = STATE_DIR / _BACKUP_NAME
-
     if tier == "lite":
         with_lead = lead_model is not None and _detect_tier(lead_model) == "full"
         section = collab_md_section_lite(num_nodes, with_lead_playbook=with_lead)
     else:
         section = collab_md_section(num_nodes)
 
-    if claude_md.exists():
-        content = claude_md.read_text(encoding="utf-8")
-        pattern = re.compile(
-            rf"{re.escape(COLLAB_MARKER)}.*?{re.escape(COLLAB_MARKER)}",
-            re.DOTALL,
-        )
-        # Save backup of original (pre-collab) content — only if we don't have one yet
-        if not backup.exists():
-            original = pattern.sub("", content).strip() if pattern.search(content) else content
-            backup.write_text(original, encoding="utf-8")
-        if pattern.search(content):
-            content = pattern.sub(section, content)
-        else:
-            content = content.rstrip() + "\n\n" + section
-    else:
-        content = section
-        # No existing file — backup is empty (file was created by us)
-        if not backup.exists():
-            backup.write_text("", encoding="utf-8")
+    with _session_lock(STATE_DIR):
+        try:
+            session = _session(STATE_DIR, project_dir)
+            if claude_md.is_symlink():
+                raise ValueError("Refusing to replace a symlinked CLAUDE.md.")
+            original = claude_md.read_bytes().decode("utf-8") if claude_md.exists() else None
+            content = original or ""
+            if COLLAB_MARKER in content:
+                before, after = _split_section(content, session)
+                if session is None:
+                    session = {"original": before + after, "separator": ""}
+            else:
+                separator = "\n\n" if content else ""
+                before, after = content + separator, ""
+                session = {"original": original, "separator": separator}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SystemExit(f"Cannot start session: {exc}") from exc
 
-    claude_md.write_text(content, encoding="utf-8")
+        # Check ownership before touching shared state, including on a fresh launch.
+        if reset:
+            reset_state()
+        session.update(project=str(project_dir), section=section)
+        _replace_text(STATE_DIR / _SESSION_NAME, json.dumps(session))
+        _replace_text(claude_md, before + section + after)
     print(f"  Updated: {claude_md}")
 
 
-def cleanup_claude_md(project_dir: Path):
-    """Remove collaboration instructions from CLAUDE.md, restoring original content.
-    Uses the backup saved during setup, or strips markers if no backup exists."""
+def cleanup_claude_md(project_dir: Path, *, state_dir: Path | None = None,
+                      stop: bool = False) -> bool:
+    """Remove only our block. A full stop also requires a matching session owner."""
+    state_dir = state_dir or STATE_DIR
+    project_dir = project_dir.resolve()
     claude_md = project_dir / "CLAUDE.md"
-    backup = STATE_DIR / _BACKUP_NAME
 
-    if not claude_md.exists():
-        print("  No CLAUDE.md to clean up.")
-        return
-
-    if backup.exists():
-        original = backup.read_text(encoding="utf-8")
-        if original:
-            claude_md.write_text(original, encoding="utf-8")
-            print(f"  Restored: {claude_md} (from backup)")
-        else:
-            # Backup was empty — the file was created by us, so remove it
-            claude_md.unlink()
-            print(f"  Removed: {claude_md} (was created by collab session)")
-        backup.unlink()
-    else:
-        # No backup — strip markers manually
-        content = claude_md.read_text(encoding="utf-8")
-        pattern = re.compile(
-            rf"\n*{re.escape(COLLAB_MARKER)}.*?{re.escape(COLLAB_MARKER)}\n*",
-            re.DOTALL,
-        )
-        cleaned = pattern.sub("", content).strip()
-        if cleaned:
-            claude_md.write_text(cleaned + "\n", encoding="utf-8")
-            print(f"  Cleaned: {claude_md} (stripped collab section)")
-        else:
-            claude_md.unlink()
-            print(f"  Removed: {claude_md} (only contained collab section)")
+    with _session_lock(state_dir):
+        try:
+            session = _session(state_dir, project_dir)
+            if stop and session is None:
+                raise ValueError("No recorded session for this project. State was left intact.")
+            if claude_md.is_symlink():
+                raise ValueError("Refusing to replace a symlinked CLAUDE.md.")
+            content = claude_md.read_bytes().decode("utf-8") if claude_md.exists() else ""
+            if COLLAB_MARKER in content:
+                before, after = _split_section(content, session)
+                if session:
+                    original = session["original"]
+                    if original is not None and before == original + session["separator"]:
+                        before = original
+                # Never restore a whole snapshot over edits made during the session.
+                if session and session["original"] is None and not before and not after:
+                    claude_md.unlink()
+                    print(f"  Removed generated {claude_md}")
+                else:
+                    _replace_text(claude_md, before + after)
+                    print(f"  Removed collaboration instructions from {claude_md}")
+            else:
+                print("  No collaboration section, nothing to clean up.")
+        except (KeyError, TypeError, ValueError) as exc:
+            print(f"  [ERROR] {exc}")
+            return False
+        if stop:
+            reset_state()
+        (state_dir / _SESSION_NAME).unlink(missing_ok=True)
+        return True
 
 
 def reset_state():
     """Clear previous collaboration state."""
     result = subprocess.run(
-        [sys.executable, str(COLLAB_PY), "reset", "--confirm"],
-        capture_output=True, text=True,
+        [sys.executable, str(COLLAB_PY), "--state-dir", str(STATE_DIR), "reset", "--confirm"],
+        capture_output=True, text=True, check=True,
     )
     print(f"  {result.stdout.strip()}")
 
@@ -677,9 +713,9 @@ def resume_session(project_dir: Path, tier: str):
     print()
 
     # Re-inject CLAUDE.md (state is preserved, just refresh instructions)
-    pre_trust_directory(project_dir)
     print("  Refreshing CLAUDE.md...")
     setup_claude_md(project_dir, num_nodes, tier)
+    pre_trust_directory(project_dir)
 
     # Re-launch terminals
     print(f"\n  Re-launching {num_nodes} instance(s)...\n")
@@ -851,12 +887,9 @@ def _execute_launch(project_dir: Path, lead_model: str, dev_model: str,
     if tier == "lite" and _detect_tier(lead_model) == "full":
         print("           (lead playbook appended for Opus lead in mixed session)")
 
-    print("\n  Resetting collaboration state...")
-    reset_state()
-
+    print("\n  Configuring CLAUDE.md and resetting collaboration state...")
+    setup_claude_md(project_dir, num_nodes, tier, lead_model=lead_model, reset=True)
     pre_trust_directory(project_dir)
-    print("  Configuring CLAUDE.md...")
-    setup_claude_md(project_dir, num_nodes, tier, lead_model=lead_model)
 
     print(f"\n  Launching {num_nodes} instance(s) into one tabbed window...\n")
     for i, (name, desc) in enumerate(role_descs):
@@ -1026,10 +1059,10 @@ def main():
     if args.stop:
         project_dir = Path(args.project_dir).resolve() if args.project_dir else Path.cwd()
         print("\n  Cleaning up collaboration session...\n")
-        cleanup_claude_md(project_dir)
-        reset_state()
-        print("\n  Session cleaned up. CLAUDE.md restored to pre-session state.\n")
-        return
+        if not cleanup_claude_md(project_dir, stop=True):
+            return 1
+        print("\n  Session cleaned up.\n")
+        return 0
 
     num_nodes = max(2, args.nodes)
 
@@ -1064,14 +1097,9 @@ def main():
 
     roles = build_roles(num_nodes)
 
-    # ── Step 1: Reset collab state ──
-    print("  Resetting collaboration state...")
-    reset_state()
-
-    # ── Step 2: Pre-trust directory + set up CLAUDE.md ──
+    print("  Configuring CLAUDE.md and resetting collaboration state...")
+    setup_claude_md(project_dir, num_nodes, tier, reset=True)
     pre_trust_directory(project_dir)
-    print("  Configuring CLAUDE.md...")
-    setup_claude_md(project_dir, num_nodes, tier)
 
     # ── Step 3: Launch N instances ──
     print(f"\n  Launching {num_nodes} instances...\n")
@@ -1114,4 +1142,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
