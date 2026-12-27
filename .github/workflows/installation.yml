@@ -1,0 +1,42 @@
+name: Python installation
+
+on:
+  pull_request:
+    paths:
+      - pyproject.toml
+      - '*.py'
+      - PROTOCOL.md
+      - .github/workflows/installation.yml
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    strategy:
+      matrix:
+        mode: [wheel, editable]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the distribution
+        run: |
+          if [ "${{ matrix.mode }}" = editable ]; then
+            python -m pip install --no-deps -e .
+          else
+            python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP" .
+            python -m pip install --no-deps "$RUNNER_TEMP"/claude_collab-*.whl
+          fi
+      - name: Exercise all entry points away from the source tree
+        run: |
+          cd "$RUNNER_TEMP"
+          python -c 'import collab, inject, launcher; assert launcher.PROTOCOL_FILE.is_file()'
+          collab --help
+          ccollab --help
+          claude-collab --help

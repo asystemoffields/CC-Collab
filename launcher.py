@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 from pathlib import Path
 
@@ -23,6 +24,10 @@ STATE_DIR  = COLLAB_DIR / "state"
 
 # Bash-friendly path (forward slashes work in Git Bash on Windows)
 COLLAB_PY_BASH = str(COLLAB_PY).replace("\\", "/")
+
+PROTOCOL_FILE = COLLAB_DIR / "PROTOCOL.md"
+if not PROTOCOL_FILE.is_file():
+    PROTOCOL_FILE = Path(sysconfig.get_path("data")) / "share" / "claude-collab" / "PROTOCOL.md"
 
 # Default 3-node setup — overridden by --nodes N
 DEFAULT_ROLES = [
@@ -186,7 +191,7 @@ python "{p}" context set "<key>" "<val>" --by <you>
 **Dev**: follow lead instructions first. If idle: claim open tasks → create own → broadcast intent. Lock files, don't make arch decisions solo, share context via `context set`.
 **All**: messages auto-push to terminals. Poll when signals appear. Completion triggers auto-notify blocked dependents. If node crashes, `reap` reclaims its resources.
 
-Full reference: {str(COLLAB_DIR / 'PROTOCOL.md').replace(chr(92), '/')}
+Full reference: {PROTOCOL_FILE.as_posix()}
 {COLLAB_MARKER}"""
 
 
@@ -260,7 +265,7 @@ Then: `python "{p}" --brief poll <your-name>`
 
 **If lead:** also `task add "<title>" --assign <node> --by lead` | `--brief status` | `nudge <target> "<msg>"`
 {lead_section}
-Ref: {str(COLLAB_DIR / 'PROTOCOL.md').replace(chr(92), '/')}
+Ref: {PROTOCOL_FILE.as_posix()}
 {COLLAB_MARKER}"""
 
 
